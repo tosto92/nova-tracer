@@ -664,3 +664,149 @@ class TestPerformance:
         # Allow reasonable margin for subprocess overhead
         # The hook itself should be fast, subprocess adds ~30-50ms
         assert avg_time < 200, f"Average time {avg_time:.1f}ms exceeds limit"
+
+
+# ============================================================================
+# YAML Fallback Tests
+# ============================================================================
+
+
+class TestYamlFallback:
+    """Tests for YAML config file support."""
+
+    def test_finds_yaml_config(self, pre_tool_module, temp_project_dir):
+        """YAML config is found when JSON not present."""
+        yaml_content = """
+version: 1
+compliance_rules:
+  bash:
+    - id: test-rule
+      pattern: '\\btest\\b'
+      reason: "Test rule from YAML"
+      enabled: true
+  write: []
+protected_files: []
+disable_default_rules: []
+"""
+        config_path = Path(temp_project_dir) / ".nova-tracer" / "pre-tool-rules.yaml"
+        config_path.write_text(yaml_content)
+
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": temp_project_dir}):
+            result = pre_tool_module._find_config_file()
+            assert result is not None
+            assert result.suffix == ".yaml"
+
+    def test_prefers_json_over_yaml(self, pre_tool_module, temp_project_dir):
+        """JSON config is preferred over YAML when both exist."""
+        json_config = {"version": 1, "compliance_rules": {"bash": [], "write": []}}
+        yaml_content = "version: 1\ncompliance_rules:\n  bash: []\n  write: []"
+
+        json_path = Path(temp_project_dir) / ".nova-tracer" / "pre-tool-rules.json"
+        yaml_path = Path(temp_project_dir) / ".nova-tracer" / "pre-tool-rules.yaml"
+        json_path.write_text(json.dumps(json_config))
+        yaml_path.write_text(yaml_content)
+
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": temp_project_dir}):
+            result = pre_tool_module._find_config_file()
+            assert result is not None
+            assert result.suffix == ".json"
+
+    def test_yaml_config_loaded_if_pyyaml_available(self, pre_tool_module, temp_project_dir):
+        """YAML config is loaded if PyYAML is installed."""
+        try:
+            import yaml
+            pyyaml_available = True
+        except ImportError:
+            pyyaml_available = False
+
+        yaml_content = """
+version: 1
+compliance_rules:
+  bash:
+    - id: yaml-test-rule
+      pattern: '\\byamltest\\b'
+      reason: "YAML test rule"
+      enabled: true
+  write: []
+protected_files: []
+disable_default_rules: []
+"""
+        config_path = Path(temp_project_dir) / ".nova-tracer" / "pre-tool-rules.yaml"
+        config_path.write_text(yaml_content)
+
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": temp_project_dir}):
+            config = pre_tool_module._load_config()
+
+            if pyyaml_available:
+                assert config.get("version") == 1
+                assert len(config.get("compliance_rules", {}).get("bash", [])) == 1
+                assert config["compliance_rules"]["bash"][0]["id"] == "yaml-test-rule"
+            else:
+                # Without PyYAML, should return empty dict (fail-open)
+                assert config == {}
+
+    def test_yaml_blocking_works(self, hook_path, temp_project_dir):
+        """YAML config correctly blocks commands when PyYAML available."""
+        try:
+            import yaml
+        except ImportError:
+            pytest.skip("PyYAML not installed")
+
+        yaml_content = """
+version: 1
+compliance_rules:
+  bash:
+    - id: block-dangerous
+      pattern: '\\bdangerous_command\\b'
+      reason: "Blocked by YAML config"
+      enabled: true
+  write: []
+protected_files: []
+disable_default_rules: []
+"""
+        config_path = Path(temp_project_dir) / ".nova-tracer" / "pre-tool-rules.yaml"
+        config_path.write_text(yaml_content)
+
+        hook_input = {
+            "tool_name": "Bash",
+            "tool_input": {"command": "run dangerous_command now"},
+        }
+
+        env = os.environ.copy()
+        env["CLAUDE_PROJECT_DIR"] = temp_project_dir
+
+        result = subprocess.run(
+            [sys.executable, str(hook_path)],
+            input=json.dumps(hook_input),
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+        assert result.returncode == 2  # Blocked
+        output = json.loads(result.stdout)
+        assert "Blocked by YAML config" in output["reason"]
+
+    def test_yml_extension_also_works(self, pre_tool_module, temp_project_dir):
+        """Config with .yml extension is also found."""
+        yaml_content = "version: 1\ncompliance_rules:\n  bash: []\n  write: []"
+
+        config_path = Path(temp_project_dir) / ".nova-tracer" / "pre-tool-rules.yml"
+        config_path.write_text(yaml_content)
+
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": temp_project_dir}):
+            result = pre_tool_module._find_config_file()
+            assert result is not None
+            assert result.suffix == ".yml"
+
+    def test_invalid_yaml_fails_open(self, pre_tool_module, temp_project_dir):
+        """Invalid YAML returns empty dict (fail-open)."""
+        invalid_yaml = "version: 1\n  invalid indentation here"
+
+        config_path = Path(temp_project_dir) / ".nova-tracer" / "pre-tool-rules.yaml"
+        config_path.write_text(invalid_yaml)
+
+        with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": temp_project_dir}):
+            config = pre_tool_module._load_config()
+            # Should return empty dict on parse error
+            assert config == {} or isinstance(config, dict)

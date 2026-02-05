@@ -10,10 +10,10 @@ Agent Monitoring and Visibility
 Fast pre-execution check that blocks dangerous commands BEFORE execution.
 Uses simple pattern matching for speed - full NOVA scanning happens in PostToolUse.
 
-Supports configurable compliance rules via JSON config files.
-Config search order:
-  1. $CLAUDE_PROJECT_DIR/.nova-tracer/pre-tool-rules.json (project override)
-  2. {nova_dir}/config/pre-tool-rules.json (installation config)
+Supports configurable compliance rules via JSON or YAML config files.
+Config search order (JSON preferred, YAML fallback if PyYAML available):
+  1. $CLAUDE_PROJECT_DIR/.nova-tracer/pre-tool-rules.{json,yaml} (project override)
+  2. {nova_dir}/config/pre-tool-rules.{json,yaml} (installation config)
   3. Default hardcoded patterns (always available)
 
 Exit codes:
@@ -82,35 +82,62 @@ DEFAULT_CONTENT_PATTERNS: List[Tuple[str, str]] = [
 
 
 def _find_config_file() -> Optional[Path]:
-    """Find config file with priority: project > installation.
+    """Find config file with priority: project > installation, JSON > YAML.
 
     Returns the first existing config file path, or None if not found.
+    Prefers JSON (zero dependencies) but falls back to YAML if available.
     """
+    # Extensions to try, in order of preference
+    extensions = [".json", ".yaml", ".yml"]
+
     # 1. Project-level override
     project_dir = os.environ.get("CLAUDE_PROJECT_DIR")
     if project_dir:
-        project_config = Path(project_dir) / ".nova-tracer" / "pre-tool-rules.json"
-        if project_config.exists():
-            return project_config
+        for ext in extensions:
+            project_config = Path(project_dir) / ".nova-tracer" / f"pre-tool-rules{ext}"
+            if project_config.exists():
+                return project_config
 
     # 2. Installation-level config
     script_dir = Path(__file__).parent
-    install_config = script_dir.parent / "config" / "pre-tool-rules.json"
-    if install_config.exists():
-        return install_config
+    for ext in extensions:
+        install_config = script_dir.parent / "config" / f"pre-tool-rules{ext}"
+        if install_config.exists():
+            return install_config
 
     return None
 
 
+def _load_yaml(content: str) -> Dict[str, Any]:
+    """Load YAML content, returning empty dict if PyYAML not available."""
+    try:
+        import yaml
+        return yaml.safe_load(content) or {}
+    except ImportError:
+        # PyYAML not available, fail-open
+        return {}
+    except Exception:
+        # Invalid YAML, fail-open
+        return {}
+
+
 def _load_config() -> Dict[str, Any]:
-    """Load config from file, return empty dict on error (fail-open)."""
+    """Load config from file (JSON or YAML), return empty dict on error (fail-open)."""
     config_path = _find_config_file()
     if not config_path:
         return {}
 
     try:
         with open(config_path, "r", encoding="utf-8") as f:
-            return json.load(f)
+            content = f.read()
+
+        # Determine format based on extension
+        suffix = config_path.suffix.lower()
+        if suffix in (".yaml", ".yml"):
+            return _load_yaml(content)
+        else:
+            # Default to JSON
+            return json.loads(content)
     except Exception:
         # Fail-open: if config is invalid, use defaults only
         return {}
